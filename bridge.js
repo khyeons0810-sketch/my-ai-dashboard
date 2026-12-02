@@ -1,8 +1,7 @@
 /* 내 AI 대시보드 — 연결 다리 (홈페이지판)
    위젯 화면이 부르는 window.claude.use('sample') 를 쓰는 사람 본인의 AI 로 이어 준다.
-   AI 마다 연결 방식 둘 중 하나:
-   - key   : 본인 API 키. 브라우저가 Anthropic·OpenAI 에 직접 보낸다. 키는 이 브라우저(localStorage)에만 있고 우리 서버를 거치지 않는다.
-   - local : 내 PC 연결 프로그램(127.0.0.1:8790). 그 PC 에 본인이 설치·로그인한 공식 Claude Code·Codex 를 부른다(구독 사용자용).
+   연결 방식은 하나: 내 PC 연결 프로그램(127.0.0.1:8790). 그 PC 에 본인이 설치·로그인한 공식 Claude Code·Codex 를 부른다.
+   (유료 API 키 방식은 2026-12-02 대표님 지시로 뺐다 — 각자 PC의 구독 AI만 쓴다)
    AI 연결은 선택: 하나도 없어도 위젯은 그대로 쓸 수 있다. */
 (() => {
 const LOCAL_PORT = 8790;
@@ -22,11 +21,13 @@ const fail = (code, extra) => Object.assign(new Error(code), { code }, extra || 
 const CKEY = 'dash.conn';
 function loadConn() {
   let c = {}; try { c = JSON.parse(localStorage.getItem(CKEY) || '{}') || {}; } catch {}
-  for (const k of ['claude', 'gpt']) c[k] = Object.assign({ via: null, key: '', model: '' }, c[k] || {});
+  // 예전 버전에서 저장한 API 키 연결은 지운다
+  for (const k of ['claude', 'gpt']) c[k] = { via: c[k] && c[k].via === 'local' ? 'local' : null };
   return c;
 }
 let CONN = loadConn();
-const saveConn = () => localStorage.setItem(CKEY, JSON.stringify(CONN, (k, v) => k === '_models' ? undefined : v));
+const saveConn = () => localStorage.setItem(CKEY, JSON.stringify(CONN));
+saveConn();
 
 /* ───────── 내 PC 연결 프로그램 ───────── */
 let LST = null;   // 프로그램 상태 (null = 꺼져 있거나 설치 안 됨)
@@ -48,9 +49,7 @@ const localReady = k => !!(LST && LST.ai[k] && LST.ai[k].state === 'ok');
 function ready(k) {
   if (k === 'collab') return ready('claude') && ready('gpt');
   const c = CONN[k]; if (!c) return false;
-  if (c.via === 'key') return !!c.key;
-  if (c.via === 'local') return localReady(k);
-  return false;
+  return c.via === 'local' && localReady(k);
 }
 const readyList = () => ['claude', 'gpt', 'collab'].filter(ready);
 function curAI() { const c = localStorage.getItem('dash.ai'); return ready(c) ? c : (readyList()[0] || null); }
@@ -73,67 +72,6 @@ function paintBits() {
     sel.disabled = !list.length;
     sel.title = cur === 'collab' ? 'GPT 초안 → Claude 검토 → GPT 최종 답 (화면 바꾸기는 안 됨)' : '대화할 AI';
   }
-}
-
-/* ───────── API 키 직접 호출 ───────── */
-const ANT = 'https://api.anthropic.com/v1', OAI = 'https://api.openai.com/v1';
-const antHead = key => ({ 'x-api-key': key, 'anthropic-version': '2023-06-01', 'anthropic-dangerous-direct-browser-access': 'true', 'content-type': 'application/json' });
-const oaiHead = key => ({ Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' });
-
-async function httpErr(r) {
-  let msg = ''; try { const j = await r.json(); msg = (j.error && (j.error.message || j.error.type)) || ''; } catch {}
-  if (r.status === 401 || r.status === 403) return fail('bad_key', { detail: msg });
-  if (r.status === 429) return fail('rate_limited', { detail: msg });
-  return fail('ai_error', { detail: `${r.status} ${msg}` });
-}
-
-/* 키로 모델 목록을 받아 온다 = 키 확인 겸 모델 고르기 */
-async function listModels(k, key) {
-  let r;
-  try { r = k === 'claude' ? await fetch(ANT + '/models?limit=100', { headers: antHead(key) }) : await fetch(OAI + '/models', { headers: oaiHead(key) }); }
-  catch { throw fail('offline'); }
-  if (!r.ok) throw await httpErr(r);
-  const j = await r.json();
-  let ids = (j.data || []).map(m => m.id);
-  if (k === 'gpt') ids = ids.filter(id => /^(gpt-|o\d|chatgpt-)/.test(id) && !/(audio|realtime|transcribe|tts|image|search|embedding|instruct)/.test(id)).sort().reverse();
-  return ids;
-}
-function pickDefault(k, ids) {
-  if (k === 'claude') return ids.find(i => /sonnet/.test(i)) || ids[0] || '';
-  return ids.find(i => /^gpt-\d/.test(i) && !/(mini|nano)/.test(i)) || ids[0] || '';
-}
-
-async function* sseLines(res, signal) {
-  const rd = res.body.getReader(), dec = new TextDecoder(); let buf = '';
-  try {
-    for (;;) {
-      const { value, done } = await rd.read(); if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let i; while ((i = buf.indexOf('\n')) >= 0) { const l = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (l) yield l; }
-    }
-  } catch { throw fail(signal && signal.aborted ? 'cancelled' : 'offline'); }
-}
-
-async function streamKey(k, prompt, signal, onDelta) {
-  const c = CONN[k]; let res, text = '';
-  const body = k === 'claude'
-    ? { model: c.model, max_tokens: 8000, stream: true, system: CHAT_SYSTEM, messages: [{ role: 'user', content: prompt }] }
-    : { model: c.model, stream: true, messages: [{ role: 'system', content: CHAT_SYSTEM }, { role: 'user', content: prompt }] };
-  try { res = await fetch(k === 'claude' ? ANT + '/messages' : OAI + '/chat/completions', { method: 'POST', headers: k === 'claude' ? antHead(c.key) : oaiHead(c.key), body: JSON.stringify(body), signal }); }
-  catch { throw fail(signal && signal.aborted ? 'cancelled' : 'offline'); }
-  if (!res.ok) throw await httpErr(res);
-  for await (const l of sseLines(res, signal)) {
-    if (!l.startsWith('data:')) continue;
-    const d = l.slice(5).trim(); if (d === '[DONE]') break;
-    let ev; try { ev = JSON.parse(d); } catch { continue; }
-    let v = '';
-    if (k === 'claude') {
-      if (ev.type === 'content_block_delta' && ev.delta && ev.delta.type === 'text_delta') v = ev.delta.text;
-      else if (ev.type === 'error') throw fail('ai_error', { detail: ev.error && ev.error.message });
-    } else v = (ev.choices && ev.choices[0] && ev.choices[0].delta && ev.choices[0].delta.content) || '';
-    if (v) { text += v; onDelta && onDelta(text); }
-  }
-  return text;
 }
 
 /* ───────── 내 PC 프로그램으로 호출 ───────── */
@@ -161,9 +99,9 @@ async function streamLocal(k, prompt, signal, onDelta) {
   return text;
 }
 
-const streamOne = (k, prompt, signal, onDelta) => (CONN[k].via === 'key' ? streamKey : streamLocal)(k, prompt, signal, onDelta);
+const streamOne = streamLocal;
 
-/* 협업: GPT 초안 → Claude 검토 → GPT 최종 (연결 방식이 섞여 있어도 됨) */
+/* 협업: GPT 초안 → Claude 검토 → GPT 최종 */
 async function streamCollab(prompt, signal, onDelta, onStep) {
   onStep && onStep('① GPT가 초안을 쓰는 중…');
   const d = await streamOne('gpt', prompt + '\n\n(위 질문에 대한 답 초안을 써 주세요.)', signal);
@@ -270,14 +208,12 @@ const css = `
 document.head.append(Object.assign(document.createElement('style'), { textContent: css }));
 
 let step = 1, chosen = null;
-const tabOf = {};   // AI 별로 지금 보고 있는 연결 방식 탭
 function openWizard(startStep) {
   document.getElementById('aiw')?.remove();
   const ov = document.createElement('div'); ov.id = 'aiw';
   ov.innerHTML = '<div class="box" role="dialog" aria-modal="true" aria-label="AI 연결"></div>';
   document.body.append(ov);
   chosen = new Set(['claude', 'gpt'].filter(k => CONN[k].via));
-  for (const k of ['claude', 'gpt']) tabOf[k] = CONN[k].via || (localReady(k) || ON_LOCAL ? 'local' : 'key');
   step = startStep || 1;
   draw();
 }
@@ -290,8 +226,8 @@ function draw() {
   if (step === 1) {
     const opt = (k, t, d) => `<button class="opt" data-k="${k}" aria-pressed="${k === 'none' ? chosen.size === 0 : chosen.has(k)}"><b>${t}</b><span>${d}</span></button>`;
     box.innerHTML = `${bar}<h2>어떤 AI를 쓰고 계세요?</h2>
-      <p class="lead">쓰는 것만 고르세요. 둘 다 안 써도 괜찮아요. 위젯은 AI 없이도 다 쓸 수 있어요.</p>
-      <div class="pick">${opt('claude', 'Claude', 'Anthropic API 키 또는 Claude 구독(Pro·Max)')}${opt('gpt', 'ChatGPT', 'OpenAI API 키 또는 ChatGPT 구독')}${opt('none', '안 써요', 'AI 없이 위젯만 쓸게요')}</div>
+      <p class="lead">쓰는 것만 고르세요. 둘 다 안 써도 괜찮아요. 위젯은 AI 없이도 다 쓸 수 있어요.<br>이미 쓰고 있는 구독으로 연결해요. API 키나 추가 요금은 필요 없어요.</p>
+      <div class="pick">${opt('claude', 'Claude', 'Claude 구독(Pro·Max) — PC의 Claude Code로 연결')}${opt('gpt', 'ChatGPT', 'ChatGPT 구독(Plus 등) — PC의 Codex로 연결')}${opt('none', '안 써요', 'AI 없이 위젯만 쓸게요')}</div>
       <div class="foot"><button class="btn ghost" data-a="skip">나중에 하기</button><button class="btn primary" data-a="next">다음</button></div>`;
     box.querySelectorAll('.opt').forEach(b => b.onclick = () => {
       const k = b.dataset.k;
@@ -301,14 +237,13 @@ function draw() {
   } else if (step === 2) {
     const ks = [...chosen];
     box.innerHTML = `${bar}<h2>연결하기</h2>
-      <p class="lead">AI마다 편한 방법 하나를 고르세요. 사용량과 요금은 각자 계정에서 나가요. 이 홈페이지는 여러분의 키나 로그인 정보를 받지 않아요.</p>
+      <p class="lead">내 PC에 <b>연결 프로그램</b>을 켜 두면, 그 PC에 로그인된 공식 Claude Code·Codex를 이 홈페이지에서 불러 써요. 이미 쓰는 구독 안에서 쓰고, 이 홈페이지는 로그인 정보를 받지 않아요.</p>
       <div class="cards">${ks.map(card).join('')}</div>
       <div class="foot"><button class="btn ghost" data-a="back">이전</button><div class="row" style="margin:0"><button class="btn" data-a="recheck">↻ 다시 확인</button><button class="btn primary" data-a="next">다음</button></div></div>`;
-    box.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tabOf[b.dataset.ai] = b.dataset.tab; draw(); });
     box.querySelectorAll('[data-do]').forEach(el => el.onclick = () => act(el.dataset.ai, el.dataset.do, el));
   } else {
     const on = ['claude', 'gpt'].filter(ready);
-    const how = k => CONN[k].via === 'key' ? `API 키 · ${esc(CONN[k].model)}` : 'PC 연결 프로그램';
+    const how = () => 'PC 연결 프로그램';
     const line = k => `<div class="card"><h3>${LONG[k]} ${ready(k) ? `<span class="bdg ok">✓ 사용</span><span class="small">${how(k)}</span>` : '<span class="bdg mute">안 씀</span>'}</h3></div>`;
     box.innerHTML = `${bar}<h2>${on.length ? '준비됐어요' : 'AI 없이 시작해요'}</h2>
       <p class="lead">${on.length === 2 ? 'Claude·GPT 둘 다 연결됐어요. 대화창에서 <b>협업</b>(GPT 초안 → Claude 검토 → GPT 최종 답)도 쓸 수 있어요.'
@@ -323,37 +258,19 @@ function draw() {
 async function nav(a, b) {
   if (a === 'skip' || a === 'done') return finish();
   if (a === 'back') { step--; return draw(); }
-  if (a === 'recheck') { b.disabled = true; await refresh(); return draw(); }
+  if (a === 'recheck') { b.disabled = true; await refresh(); autoLink(); return draw(); }
   if (a === 'next' && step === 1) {
-    for (const k of ['claude', 'gpt']) if (!chosen.has(k)) CONN[k] = { via: null, key: '', model: '' };
-    saveConn(); paintBits();
+    for (const k of ['claude', 'gpt']) if (!chosen.has(k)) CONN[k] = { via: null };
+    autoLink();
     step = chosen.size ? 2 : 3; return draw();
   }
-  if (a === 'next' && step === 2) { await refresh(); step = 3; return draw(); }
+  if (a === 'next' && step === 2) { await refresh(); autoLink(); step = 3; return draw(); }
 }
 
 function card(k) {
-  const tab = tabOf[k], c = CONN[k];
-  const tabs = `<div class="tabs" role="group" aria-label="연결 방식">
-    <button data-ai="${k}" data-tab="key" aria-pressed="${tab === 'key'}">API 키로</button>
-    <button data-ai="${k}" data-tab="local" aria-pressed="${tab === 'local'}">구독으로 (내 PC 프로그램)</button></div>`;
-  const using = ready(k) ? `<span class="bdg ok">✓ ${c.via === 'key' ? 'API 키로' : 'PC 프로그램으로'} 연결됨</span>` : '<span class="bdg mute">연결 안 됨</span>';
-  return `<div class="card"><h3>${LONG[k]} ${using}</h3>${tabs}${tab === 'key' ? keyBody(k) : localBody(k)}<div class="msg" id="aiw-m-${k}"></div></div>`;
+  const using = ready(k) ? '<span class="bdg ok">✓ 연결됨</span>' : '<span class="bdg mute">연결 안 됨</span>';
+  return `<div class="card"><h3>${LONG[k]} ${using}</h3>${localBody(k)}<div class="msg" id="aiw-m-${k}"></div></div>`;
 }
-
-function keyBody(k) {
-  const c = CONN[k], has = c.via === 'key' && c.key;
-  const site = k === 'claude' ? 'https://console.anthropic.com/settings/keys' : 'https://platform.openai.com/api-keys';
-  const models = c._models || (c.model ? [c.model] : []);
-  return `<div class="small">${k === 'claude' ? 'Anthropic' : 'OpenAI'} API 키를 넣으면 이 브라우저가 ${k === 'claude' ? 'Anthropic' : 'OpenAI'}에 직접 보내요.
-      키는 <b>이 브라우저에만</b> 저장되고 우리 서버로 가지 않아요. 쓴 만큼 API 요금이 나가요. <a href="${site}" target="_blank" rel="noopener">키 만들기</a></div>
-    <div class="row"><input type="password" id="key-${k}" placeholder="${has ? '저장된 키 있음 (바꾸려면 새로 입력)' : (k === 'claude' ? 'sk-ant-...' : 'sk-...')}" autocomplete="off">
-      <button class="btn primary sm" data-ai="${k}" data-do="savekey">${has ? '키 바꾸기' : '연결'}</button></div>
-    ${has ? `<div class="row"><select id="model-${k}" aria-label="모델">${models.map(m => `<option ${m === c.model ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select>
-      <button class="btn sm" data-ai="${k}" data-do="setmodel">모델 저장</button><button class="btn sm" data-ai="${k}" data-do="testkey">연결 시험</button>
-      <button class="btn ghost sm" data-ai="${k}" data-do="forget">키 지우기</button></div>` : ''}`;
-}
-
 function localBody(k) {
   if (!LST) return `<div class="small">구독(Claude Pro·Max, ChatGPT Plus 등)으로 쓰려면 이 PC에 <b>연결 프로그램</b>을 켜 두어야 해요.
       프로그램이 이 PC의 공식 ${k === 'claude' ? 'Claude Code' : 'Codex'}를 불러 쓰고, 로그인은 공식 창에서 직접 해요.</div>
@@ -373,49 +290,31 @@ function localBody(k) {
 async function act(k, what, el) {
   const m = () => document.getElementById('aiw-m-' + k);
   const say = (t, cls = '') => { const e = m(); if (e) { e.className = 'msg ' + cls; e.textContent = t; } };
-  const errText = e => e.code === 'bad_key' ? '키가 맞지 않아요.' : e.code === 'offline' ? '연결하지 못했어요. 인터넷을 확인해 주세요.' : (e.detail || e.message);
+  const errText = e => e.code === 'offline' ? '연결하지 못했어요. PC 연결 프로그램이 켜져 있는지 확인해 주세요.' : (e.detail || e.message);
   try {
-    if (what === 'savekey') {
-      const inp = document.getElementById('key-' + k), key = inp.value.trim(); if (!key) return say('키를 넣어 주세요.', 'bad');
-      el.disabled = true; say('키 확인 중…');
-      const ids = await listModels(k, key);
-      const keep = CONN[k].model && ids.includes(CONN[k].model) ? CONN[k].model : pickDefault(k, ids);
-      CONN[k] = { via: 'key', key, model: keep, _models: ids };
-      saveConn(); paintBits(); draw(); return say(`✓ 연결됐어요. 모델 ${ids.length}개 중 ${keep} 로 골랐어요.`, 'ok');
-    }
-    if (what === 'setmodel') { CONN[k].model = document.getElementById('model-' + k).value; saveConn(); return say('모델을 바꿨어요: ' + CONN[k].model, 'ok'); }
-    if (what === 'forget') { CONN[k] = { via: null, key: '', model: '' }; saveConn(); paintBits(); draw(); return say('키를 이 브라우저에서 지웠어요.'); }
-    if (what === 'testkey') {
-      el.disabled = true; say('시험 질문을 보내는 중…'); const t0 = performance.now();
-      const r = await streamKey(k, "연결 시험입니다. 다른 말 없이 '연결 완료' 네 글자만 답하세요."); el.disabled = false;
-      return say(`✓ 답을 받았어요 (${((performance.now() - t0) / 1000).toFixed(1)}초): "${r.trim().slice(0, 60)}"`, 'ok');
-    }
     if (what === 'testlocal') {
       el.disabled = true; say('시험 질문을 보내는 중… (보통 5~30초)');
       const r = await lj('/api/test', { ai: k }); el.disabled = false;
       return r.ok ? say(`✓ 답을 받았어요 (${r.sec}초): "${r.reply}"`, 'ok') : say('실패: ' + r.error, 'bad');
     }
-    if (what === 'uselocal') { CONN[k] = { via: 'local', key: '', model: '' }; saveConn(); paintBits(); draw(); return say('✓ PC 연결 프로그램으로 연결했어요.', 'ok'); }
+    if (what === 'uselocal') { CONN[k] = { via: 'local' }; saveConn(); paintBits(); draw(); return say('✓ PC 연결 프로그램으로 연결했어요.', 'ok'); }
     if (what === 'install') { await lj('/api/install', { ai: k }); return say('설치 창을 열었어요. 끝나면 [다시 확인]을 눌러 주세요.'); }
     if (what === 'login') { const r = await lj('/api/login', { ai: k }); return r.error ? say(r.error, 'bad') : say('로그인 창을 열었어요. 로그인한 뒤 [다시 확인]을 눌러 주세요.'); }
   } catch (e) { if (el) el.disabled = false; say('실패: ' + errText(e), 'bad'); }
 }
 
-/* 키 연결 상태면 모델 목록을 다시 받아 둔다 (마법사에서 고르기용) */
-async function warmModels() {
-  for (const k of ['claude', 'gpt']) if (CONN[k].via === 'key' && CONN[k].key && !CONN[k]._models)
-    try { CONN[k]._models = await listModels(k, CONN[k].key); } catch {}
-}
+/* 고른 AI 가 PC 에서 로그인돼 있으면 바로 연결해 준다 */
+function autoLink() { for (const k of chosen || []) if (!CONN[k].via && localReady(k)) CONN[k] = { via: 'local' }; saveConn(); paintBits(); }
 
 /* ───────── 시작 ───────── */
 window.addEventListener('DOMContentLoaded', async () => {
   const sel = document.getElementById('chatAI');
   if (sel) sel.onchange = () => { localStorage.setItem('dash.ai', sel.value); paintBits(); };
   const b = document.getElementById('btnAI');
-  if (b) b.onclick = async () => { await refresh(); await warmModels(); openWizard(1); };
+  if (b) b.onclick = async () => { await refresh(); openWizard(1); };
   paintBits();
   await refresh();
   if (!localStorage.getItem('dash.onboarded')) openWizard(1);
 });
-window.dashOpenWizard = async () => { await refresh(); await warmModels(); openWizard(1); };
+window.dashOpenWizard = async () => { await refresh(); openWizard(1); };
 })();
