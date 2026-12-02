@@ -7,7 +7,8 @@
 const LOCAL_PORT = 8790;
 const ON_LOCAL = ['127.0.0.1', 'localhost'].includes(location.hostname) && location.port === String(LOCAL_PORT);
 const LOCAL = ON_LOCAL ? '' : `http://127.0.0.1:${LOCAL_PORT}`;
-const PROGRAM_URL = 'MyAIDashboard.exe';   // 홈페이지에 같이 올릴 PC 연결 프로그램
+// PC 연결 프로그램: 2026-12-02 exe(윈도우 스마트 앱 컨트롤 차단) → PowerShell 한 줄 실행으로 바꿈
+const CONNECT_CMD = 'irm https://khyeons0810-sketch.github.io/my-ai-dashboard/connect.ps1 | iex';
 const CHAT_SYSTEM = '너는 개인 대시보드 안의 AI 도우미다. 한국어 존댓말로, 결론부터 짧게 답한다. '
   + '도구·파일·인터넷은 쓸 수 없으니 도구 호출 흉내(XML·함수 호출 형식)를 절대 쓰지 말고 글로만 답한다. '
   + '사용자 메시지에 정해진 답 형식(JSON 등)이 있으면 그 형식을 정확히 지킨다.';
@@ -274,7 +275,8 @@ function card(k) {
 function localBody(k) {
   if (!LST) return `<div class="small">구독(Claude Pro·Max, ChatGPT Plus 등)으로 쓰려면 이 PC에 <b>연결 프로그램</b>을 켜 두어야 해요.
       프로그램이 이 PC의 공식 ${k === 'claude' ? 'Claude Code' : 'Codex'}를 불러 쓰고, 로그인은 공식 창에서 직접 해요.</div>
-    <div class="row"><a class="btn primary sm" href="${PROGRAM_URL}" download>PC 연결 프로그램 받기</a><span class="small">받아서 실행한 뒤 [다시 확인]을 누르세요.</span></div>`;
+    <div class="small" style="margin-top:6px">① 시작 메뉴에서 <b>PowerShell</b>을 열고 ② 아래 한 줄을 붙여넣어 Enter ③ 그 창은 켜 둔 채 [다시 확인]을 누르세요. (윈도우 전용)</div>
+    <div class="row"><code style="user-select:all;word-break:break-all">${esc(CONNECT_CMD)}</code><button class="btn primary sm" data-ai="${k}" data-do="copycmd">복사</button></div>`;
   const a = LST.ai[k];
   const badge = { ok: '<span class="bdg ok">공식 프로그램 로그인됨</span>', login: '<span class="bdg warn">로그인 필요</span>',
     missing: '<span class="bdg mute">설치 안 됨</span>', unknown: '<span class="bdg bad">확인 실패</span>' }[a.state];
@@ -292,6 +294,10 @@ async function act(k, what, el) {
   const say = (t, cls = '') => { const e = m(); if (e) { e.className = 'msg ' + cls; e.textContent = t; } };
   const errText = e => e.code === 'offline' ? '연결하지 못했어요. PC 연결 프로그램이 켜져 있는지 확인해 주세요.' : (e.detail || e.message);
   try {
+    if (what === 'copycmd') {
+      try { await navigator.clipboard.writeText(CONNECT_CMD); return say('✓ 복사했어요. PowerShell 창에 붙여넣고 Enter를 누르세요.', 'ok'); }
+      catch { return say('복사가 막혀 있어요. 위 명령을 직접 선택해 복사해 주세요.'); }
+    }
     if (what === 'testlocal') {
       el.disabled = true; say('시험 질문을 보내는 중… (보통 5~30초)');
       const r = await lj('/api/test', { ai: k }); el.disabled = false;
